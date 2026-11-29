@@ -53,12 +53,38 @@ public class CoordinadorSedes //protocolo entre sedes: atiende mensajes que lleg
     // Solicitudes de esta sede hacia otra
     public bool ReservarRemoto(string sede, string pedidoId, string codigo, int cantidad, out string motivo) //true si la otra sede apartó las unidades
     {
-        motivo = "La sede no respondió."; //temporal: se comporta como sede sin respuesta
-        return false;
-    }
-    public void ConfirmarRemoto(string sede, string pedidoId) { } //la otra sede descuenta lo reservado
-    public void LiberarRemoto(string sede, string pedidoId) { } //la otra sede devuelve lo reservado
+        Mensaje respuesta = _mensajeria.EnviarYEsperar(new Mensaje
+        {
+            Tipo = TipoMensaje.SolicitudReserva,
+            SedeOrigen = _codigoSede,
+            SedeDestino = sede,
+            PedidoId = pedidoId,
+            Codigo = codigo,
+            Cantidad = cantidad
+        }, TiempoEsperaMs);
 
+        if (respuesta == null)
+        {
+            motivo = "La sede " + sede + " no respondió.";
+            return false;
+        }
+        if (!respuesta.Aceptado)
+        {
+            motivo = respuesta.Texto ?? "La sede rechazó la reserva.";
+            return false;
+        }
+        motivo = null;
+        return true;
+    }
+    public void ConfirmarRemoto(string sede, string pedidoId) //la otra sede descuenta lo reservado
+    {
+        _mensajeria.Enviar(new Mensaje { Tipo = TipoMensaje.Confirmar, SedeOrigen = _codigoSede, SedeDestino = sede, PedidoId = pedidoId });
+    }
+
+    public void LiberarRemoto(string sede, string pedidoId) //la otra sede devuelve lo reservado
+    {
+        _mensajeria.Enviar(new Mensaje { Tipo = TipoMensaje.Liberar, SedeOrigen = _codigoSede, SedeDestino = sede, PedidoId = pedidoId });
+    }
     // Avisos a todas las sedes
     public void AnunciarExistencia(string codigo, int cantidad) //difunde la existencia local nueva
     {
