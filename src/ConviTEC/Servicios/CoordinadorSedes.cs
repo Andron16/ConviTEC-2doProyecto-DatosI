@@ -1,5 +1,6 @@
 using ConviTEC.Mensajeria; //ClienteMensajeria, Mensaje
 using System; //Console
+using ConviTEC.Modelos; //ProductoLocal
 
 namespace ConviTEC.Servicios;
 
@@ -27,11 +28,13 @@ public class CoordinadorSedes //protocolo entre sedes: atiende mensajes que lleg
                 case TipoMensaje.SolicitudReserva: AtenderReserva(mensaje); break;
                 case TipoMensaje.Confirmar: _inventario.Confirmar(mensaje.PedidoId); break;
                 case TipoMensaje.Liberar: _inventario.Liberar(mensaje.PedidoId); break;
-                default: break; //los demás tipos se agregan en el commit 6
+                case TipoMensaje.InventarioActualizado: _inventario.ActualizarCopiaGlobal(mensaje.SedeOrigen, mensaje.Codigo, mensaje.Cantidad); break;
+                case TipoMensaje.SolicitudInventario: EnviarInventario(mensaje.SedeOrigen); break;
+                default: break; //RespuestaReserva solo llega como respuesta esperada
             }
         }
     } //se asigna a mensajeria.AlRecibir: atiende SolicitudReserva, Confirmar, Liberar, InventarioActualizado y SolicitudInventario
-private void AtenderReserva(Mensaje solicitud) //aparta en el inventario local y responde a quien pidió
+    private void AtenderReserva(Mensaje solicitud) //aparta en el inventario local y responde a quien pidió
     {
         bool aceptado = _inventario.Reservar(solicitud.PedidoId, solicitud.Codigo, solicitud.Cantidad);
         _mensajeria.Enviar(new Mensaje
@@ -57,6 +60,27 @@ private void AtenderReserva(Mensaje solicitud) //aparta en el inventario local y
     public void LiberarRemoto(string sede, string pedidoId) { } //la otra sede devuelve lo reservado
 
     // Avisos a todas las sedes
-    public void AnunciarExistencia(string codigo, int cantidad) { } //difunde InventarioActualizado con la existencia local nueva
-    public void SolicitarInventarios() { } //al arrancar: pide a las demás sedes sus existencias
+    public void AnunciarExistencia(string codigo, int cantidad) //difunde la existencia local nueva
+    {
+        _mensajeria.Difundir(new Mensaje { Tipo = TipoMensaje.InventarioActualizado, SedeOrigen = _codigoSede, Codigo = codigo, Cantidad = cantidad });
+    }
+    public void SolicitarInventarios() //al arrancar: pide a las demás sedes sus existencias
+    {
+        _mensajeria.Difundir(new Mensaje { Tipo = TipoMensaje.SolicitudInventario, SedeOrigen = _codigoSede });
+    }
+    private void EnviarInventario(string destino) //una InventarioActualizado por producto a quien lo pidió
+    {
+        ProductoLocal[] productos = _inventario.Inventario();
+        for (int i = 0; i < productos.Length; i++)
+        {
+            _mensajeria.Enviar(new Mensaje
+            {
+                Tipo = TipoMensaje.InventarioActualizado,
+                SedeOrigen = _codigoSede,
+                SedeDestino = destino,
+                Codigo = productos[i].Codigo,
+                Cantidad = productos[i].Disponible
+            });
+        }
+    }
 }
