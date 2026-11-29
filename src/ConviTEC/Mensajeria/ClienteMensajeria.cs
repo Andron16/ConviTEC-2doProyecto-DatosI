@@ -1,20 +1,70 @@
 using System; //Action
+using RabbitMQ.Client; //ConnectionFactory, IConnection, IModel, ExchangeType
+
 
 namespace ConviTEC.Mensajeria;
 
-// Mientras C no lo implemente, se comporta como si no hubiera conexión:
-// no envía nada y EnviarYEsperar devuelve null (como si la otra sede no respondiera).
-// Así el resto del sistema puede probarse sin RabbitMQ.
 public class ClienteMensajeria //conexión de esta sede con el intermediario de mensajes (RabbitMQ)
 {
-    public ClienteMensajeria(string host, string usuario, string clave, string codigoSede) { } //solo guarda los datos (lo implementa C)
+    private const string Intercambio = "convitec"; //directo: routing key = código de la sede destino
+    private const string IntercambioTodos = "convitec.todos"; //fanout: llega a todas las sedes
 
-    public bool Conectado => false; //true si la conexión con RabbitMQ está activa
+    private readonly string _host;
+    private readonly string _usuario;
+    private readonly string _clave;
+    private readonly string _codigoSede; //ej. "ALA"
+    private string NombreCola => "sede." + _codigoSede;
+
+    private IConnection _conexion;
+    private IModel _canal;
+    private volatile bool _conectado;
+    public ClienteMensajeria(string host, string usuario, string clave, string codigoSede)
+    {
+        _host = host;
+        _usuario = usuario;
+        _clave = clave;
+        _codigoSede = codigoSede;
+    } 
+
+    public bool Conectado => _conectado;
     public Action<Mensaje> AlRecibir { get; set; } //lo asigna D: qué hacer con cada mensaje que llega (excepto las respuestas que se están esperando)
 
-    public bool Conectar() => false; //abre la conexión y la cola de esta sede; false si no se pudo
+    public bool Conectar() //abre la conexión y declara intercambios y cola; false si falla (nunca lanza)
+    {
+        try
+        {
+            ConnectionFactory fabrica = new ConnectionFactory { HostName = _host, UserName = _usuario, Password = _clave };
+            _conexion = fabrica.CreateConnection();
+            _conexion.ConnectionShutdown += (s, e) => _conectado = false; //si RabbitMQ se cae, Conectado lo refleja
+            _canal = _conexion.CreateModel();
+
+            _canal.ExchangeDeclare(Intercambio, ExchangeType.Direct, true);
+            _canal.ExchangeDeclare(IntercambioTodos, ExchangeType.Fanout, true);
+            _canal.QueueDeclare(NombreCola, true, false, false, null); //durable: sobrevive si la sede está apagada
+            _canal.QueueBind(NombreCola, Intercambio, _codigoSede);
+            _canal.QueueBind(NombreCola, IntercambioTodos, "");
+
+            _conectado = true;
+            return true;
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine($"[aviso] No se pudo conectar a RabbitMQ en {_host}: {e.Message}");
+            _conectado = false;
+            return false;
+        }
+    }
     public void Enviar(Mensaje mensaje) { } //envía a la cola de mensaje.SedeDestino
     public void Difundir(Mensaje mensaje) { } //envía a todas las demás sedes
     public Mensaje EnviarYEsperar(Mensaje mensaje, int milisegundos) => null; //envía y espera la respuesta (RespuestaA == mensaje.Id); null si no llega a tiempo
-    public void Cerrar() { } //cierra la conexión al apagar la sede
+    public void Cerrar() //cierre simple; se mejora en el commit 3
+    {
+        _conectado = false;
+        try
+        {
+            if (_canal != null && _canal.IsOpen) _canal.Close();
+            if (_conexion != null && _conexion.IsOpen) _conexion.Close();
+        }
+        catch (Exception e) { Console.WriteLine($"[aviso] Error al cerrar RabbitMQ: {e.Message}"); }
+    }
 }
