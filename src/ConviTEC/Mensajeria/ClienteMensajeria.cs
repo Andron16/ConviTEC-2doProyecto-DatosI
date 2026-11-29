@@ -1,5 +1,7 @@
 using System; //Action
 using RabbitMQ.Client; //ConnectionFactory, IConnection, IModel, ExchangeType
+using System.Text; //Encoding
+using System.Text.Json; //JsonSerializer
 
 
 namespace ConviTEC.Mensajeria;
@@ -14,7 +16,7 @@ public class ClienteMensajeria //conexión de esta sede con el intermediario de 
     private readonly string _clave;
     private readonly string _codigoSede; //ej. "ALA"
     private string NombreCola => "sede." + _codigoSede;
-
+    private readonly object _candadoCanal = new object(); //IModel no es seguro en paralelo
     private IConnection _conexion;
     private IModel _canal;
     private volatile bool _conectado;
@@ -24,7 +26,7 @@ public class ClienteMensajeria //conexión de esta sede con el intermediario de 
         _usuario = usuario;
         _clave = clave;
         _codigoSede = codigoSede;
-    } 
+    }
 
     public bool Conectado => _conectado;
     public Action<Mensaje> AlRecibir { get; set; } //lo asigna D: qué hacer con cada mensaje que llega (excepto las respuestas que se están esperando)
@@ -54,8 +56,20 @@ public class ClienteMensajeria //conexión de esta sede con el intermediario de 
             return false;
         }
     }
-    public void Enviar(Mensaje mensaje) { } //envía a la cola de mensaje.SedeDestino
-    public void Difundir(Mensaje mensaje) { } //envía a todas las demás sedes
+    public void Enviar(Mensaje mensaje) => Publicar(Intercambio, mensaje == null ? null : mensaje.SedeDestino, mensaje); //a la cola de la sede destino
+
+    public void Difundir(Mensaje mensaje) => Publicar(IntercambioTodos, "", mensaje); //a todas las sedes
+
+    private void Publicar(string intercambio, string claveRuta, Mensaje mensaje) //serializa a JSON y publica
+    {
+        if (!_conectado || mensaje == null || claveRuta == null) return; //sin conexión o sin destino: no se envía
+        try
+        {
+            byte[] cuerpo = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(mensaje));
+            lock (_candadoCanal) { _canal.BasicPublish(intercambio, claveRuta, false, null, cuerpo); }
+        }
+        catch (Exception e) { Console.WriteLine($"[aviso] No se pudo enviar {mensaje.Tipo}: {e.Message}"); }
+    }
     public Mensaje EnviarYEsperar(Mensaje mensaje, int milisegundos) => null; //envía y espera la respuesta (RespuestaA == mensaje.Id); null si no llega a tiempo
     public void Cerrar() //cierre simple; se mejora en el commit 3
     {
