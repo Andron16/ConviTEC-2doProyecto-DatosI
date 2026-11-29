@@ -4,7 +4,7 @@ using System.Text; //Encoding
 using System.Text.Json; //JsonSerializer
 using System.Threading; //Thread, Monitor
 using RabbitMQ.Client.Events; //EventingBasicConsumer
-using ConviTEC.Estructuras; //Cola
+using ConviTEC.Estructuras; //Cola y listaEnlazada
 
 
 namespace ConviTEC.Mensajeria;
@@ -27,6 +27,8 @@ public class ClienteMensajeria //conexión de esta sede con el intermediario de 
     private readonly Cola<Mensaje> _entrantes = new Cola<Mensaje>(); //mensajes pendientes de procesar
     private readonly object _candadoEntrantes = new object();
     private Thread _trabajador;
+    private readonly ListaEnlazada<Espera> _esperas = new ListaEnlazada<Espera>(); //respuestas que esta sede espera
+    private readonly object _candadoEsperas = new object();
     public ClienteMensajeria(string host, string usuario, string clave, string codigoSede)
     {
         _host = host;
@@ -84,20 +86,26 @@ public class ClienteMensajeria //conexión de esta sede con el intermediario de 
         }
         catch (Exception e) { Console.WriteLine($"[aviso] No se pudo enviar {mensaje.Tipo}: {e.Message}"); }
     }
-    private void AlLlegar(byte[] cuerpo) //hilo de recepción: debe ser rápido
+    private void AlLlegar(byte[] cuerpo)
+{
+    Mensaje mensaje;
+    try { mensaje = JsonSerializer.Deserialize<Mensaje>(Encoding.UTF8.GetString(cuerpo)); }
+    catch (Exception e)
     {
-        Mensaje mensaje;
-        try { mensaje = JsonSerializer.Deserialize<Mensaje>(Encoding.UTF8.GetString(cuerpo)); }
-        catch (Exception e)
-        {
-            Console.WriteLine($"[aviso] Mensaje ilegible descartado: {e.Message}");
-            return;
-        }
-        if (mensaje == null || mensaje.SedeOrigen == _codigoSede) return; //ignora sus propios mensajes
-        if (mensaje.SedeDestino != null && mensaje.SedeDestino != _codigoSede) return; //no es para esta sede
-
-        lock (_candadoEntrantes) { _entrantes.Encolar(mensaje); Monitor.Pulse(_candadoEntrantes); }
+        Console.WriteLine($"[aviso] Mensaje ilegible descartado: {e.Message}");
+        return;
     }
+    if (mensaje == null || mensaje.SedeOrigen == _codigoSede) return;
+    if (mensaje.SedeDestino != null && mensaje.SedeDestino != _codigoSede) return;
+
+    if (mensaje.RespuestaA != null) //las respuestas nunca llegan a AlRecibir
+    {
+        EntregarRespuesta(mensaje);
+        return;
+    }
+
+    lock (_candadoEntrantes) { _entrantes.Encolar(mensaje); Monitor.Pulse(_candadoEntrantes); }
+}
 
     private void BucleProcesamiento() //hilo de trabajo: entrega cada mensaje a AlRecibir
     {
@@ -118,7 +126,47 @@ public class ClienteMensajeria //conexión de esta sede con el intermediario de 
             catch (Exception e) { Console.WriteLine($"[aviso] Error al procesar {mensaje.Tipo}: {e.Message}"); }
         }
     }
-    public Mensaje EnviarYEsperar(Mensaje mensaje, int milisegundos) => null; //envía y espera la respuesta (RespuestaA == mensaje.Id); null si no llega a tiempo
+    public Mensaje EnviarYEsperar(Mensaje mensaje, int milisegundos) //envía y espera la respuesta; null si no llega a tiempo
+    {
+        if (!_conectado || mensaje == null) return null;
+
+        Espera espera = new Espera(mensaje.Id);
+        lock (_candadoEsperas) { _esperas.Agregar(espera); } //se registra ANTES de enviar
+        try
+        {
+            Enviar(mensaje);
+            espera.Evento.Wait(milisegundos); //bloquea hasta la respuesta o hasta agotar el tiempo
+            return espera.Respuesta;
+        }
+        finally
+        {
+            lock (_candadoEsperas)
+            {
+                int indice = _esperas.IndiceDe(e => e == espera);
+                if (indice != -1) _esperas.EliminarEn(indice);
+            }
+        }
+    }
+
+    private void EntregarRespuesta(Mensaje respuesta) //despierta a quien esperaba; si nadie espera, se descarta
+    {
+        lock (_candadoEsperas)
+        {
+            Espera espera = _esperas.Buscar(e => e.IdMensaje == respuesta.RespuestaA);
+            if (espera == null) return;
+            espera.Respuesta = respuesta;
+            espera.Evento.Set();
+        }
+    }
+
+    private class Espera //una respuesta esperada, identificada por el Id del mensaje enviado
+    {
+        public string IdMensaje { get; }
+        public Mensaje Respuesta { get; set; }
+        public ManualResetEventSlim Evento { get; } = new ManualResetEventSlim(false);
+
+        public Espera(string idMensaje) { IdMensaje = idMensaje; }
+    } //envía y espera la respuesta (RespuestaA == mensaje.Id); null si no llega a tiempo
     public void Cerrar() //cierre simple; se mejora en el commit 3
     {
         lock (_candadoEntrantes) { _activo = false; Monitor.PulseAll(_candadoEntrantes); }
