@@ -2,6 +2,9 @@ using System; //Action
 using RabbitMQ.Client; //ConnectionFactory, IConnection, IModel, ExchangeType
 using System.Text; //Encoding
 using System.Text.Json; //JsonSerializer
+using System.Threading; //Thread, Monitor
+using RabbitMQ.Client.Events; //EventingBasicConsumer
+using ConviTEC.Estructuras; //Cola
 
 
 namespace ConviTEC.Mensajeria;
@@ -20,6 +23,10 @@ public class ClienteMensajeria //conexión de esta sede con el intermediario de 
     private IConnection _conexion;
     private IModel _canal;
     private volatile bool _conectado;
+    private bool _activo; //false al cerrar: el hilo de trabajo termina
+    private readonly Cola<Mensaje> _entrantes = new Cola<Mensaje>(); //mensajes pendientes de procesar
+    private readonly object _candadoEntrantes = new object();
+    private Thread _trabajador;
     public ClienteMensajeria(string host, string usuario, string clave, string codigoSede)
     {
         _host = host;
@@ -37,16 +44,23 @@ public class ClienteMensajeria //conexión de esta sede con el intermediario de 
         {
             ConnectionFactory fabrica = new ConnectionFactory { HostName = _host, UserName = _usuario, Password = _clave };
             _conexion = fabrica.CreateConnection();
-            _conexion.ConnectionShutdown += (s, e) => _conectado = false; //si RabbitMQ se cae, Conectado lo refleja
+            _conexion.ConnectionShutdown += (s, e) => _conectado = false;
             _canal = _conexion.CreateModel();
 
             _canal.ExchangeDeclare(Intercambio, ExchangeType.Direct, true);
             _canal.ExchangeDeclare(IntercambioTodos, ExchangeType.Fanout, true);
-            _canal.QueueDeclare(NombreCola, true, false, false, null); //durable: sobrevive si la sede está apagada
+            _canal.QueueDeclare(NombreCola, true, false, false, null);
             _canal.QueueBind(NombreCola, Intercambio, _codigoSede);
             _canal.QueueBind(NombreCola, IntercambioTodos, "");
 
+            EventingBasicConsumer consumidor = new EventingBasicConsumer(_canal);
+            consumidor.Received += (s, ea) => AlLlegar(ea.Body.ToArray()); //ea.Body es byte[] en la versión 6
+            _canal.BasicConsume(NombreCola, true, consumidor); //autoAck: se da por recibido al llegar
+
+            _activo = true;
             _conectado = true;
+            _trabajador = new Thread(BucleProcesamiento) { IsBackground = true };
+            _trabajador.Start();
             return true;
         }
         catch (Exception e)
@@ -70,9 +84,44 @@ public class ClienteMensajeria //conexión de esta sede con el intermediario de 
         }
         catch (Exception e) { Console.WriteLine($"[aviso] No se pudo enviar {mensaje.Tipo}: {e.Message}"); }
     }
+    private void AlLlegar(byte[] cuerpo) //hilo de recepción: debe ser rápido
+    {
+        Mensaje mensaje;
+        try { mensaje = JsonSerializer.Deserialize<Mensaje>(Encoding.UTF8.GetString(cuerpo)); }
+        catch (Exception e)
+        {
+            Console.WriteLine($"[aviso] Mensaje ilegible descartado: {e.Message}");
+            return;
+        }
+        if (mensaje == null || mensaje.SedeOrigen == _codigoSede) return; //ignora sus propios mensajes
+        if (mensaje.SedeDestino != null && mensaje.SedeDestino != _codigoSede) return; //no es para esta sede
+
+        lock (_candadoEntrantes) { _entrantes.Encolar(mensaje); Monitor.Pulse(_candadoEntrantes); }
+    }
+
+    private void BucleProcesamiento() //hilo de trabajo: entrega cada mensaje a AlRecibir
+    {
+        while (true)
+        {
+            Mensaje mensaje;
+            lock (_candadoEntrantes)
+            {
+                while (_entrantes.EstaVacia && _activo) Monitor.Wait(_candadoEntrantes);
+                if (!_activo) return;
+                mensaje = _entrantes.Desencolar();
+            }
+
+            try
+            {
+                if (AlRecibir != null) AlRecibir(mensaje);
+            }
+            catch (Exception e) { Console.WriteLine($"[aviso] Error al procesar {mensaje.Tipo}: {e.Message}"); }
+        }
+    }
     public Mensaje EnviarYEsperar(Mensaje mensaje, int milisegundos) => null; //envía y espera la respuesta (RespuestaA == mensaje.Id); null si no llega a tiempo
     public void Cerrar() //cierre simple; se mejora en el commit 3
     {
+        lock (_candadoEntrantes) { _activo = false; Monitor.PulseAll(_candadoEntrantes); }
         _conectado = false;
         try
         {
