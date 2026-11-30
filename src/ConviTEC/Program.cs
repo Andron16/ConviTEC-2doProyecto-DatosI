@@ -47,7 +47,14 @@ var rutas = new ServicioRutas(sede, sedes, grafo, pedidos, ventas);
 Intentar(() => { inventario.Cargar(); return true; }, false, "cargar el inventario"); //recupera la información guardada y reconstruye las estructuras
 Intentar(() => { pedidos.Cargar(); return true; }, false, "cargar los pedidos");
 Intentar(() => { ventas.Cargar(); return true; }, false, "cargar las ventas");
-if (mensajeria.Conectar()) { Console.WriteLine($"Conectado a RabbitMQ en {hostRabbit}."); coordinador.SolicitarInventarios(); }
+if (mensajeria.Conectar())
+{
+    Console.WriteLine($"Conectado a RabbitMQ en {hostRabbit}.");
+    coordinador.SolicitarInventarios(); //pide a las sedes que ya estaban corriendo sus existencias
+    ProductoLocal[] propios = Intentar(() => inventario.Inventario(), new ProductoLocal[0], "leer el inventario");
+    for (int i = 0; i < propios.Length; i++)
+        coordinador.AnunciarExistencia(propios[i].Codigo, propios[i].Disponible); //y les anuncia las suyas, porque ellas no saben que esta sede arrancó
+}
 else Console.WriteLine($"Sin conexión con RabbitMQ en {hostRabbit}: la sede funciona sola.");
 
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = args, ContentRootPath = carpetaProyecto });

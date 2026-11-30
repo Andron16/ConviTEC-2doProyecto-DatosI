@@ -66,7 +66,7 @@ import * as simulacion from "./simulacion.js"; //datos de prueba mientras no exi
 import { ErrorApi } from "./errores.js";
 
 export { ErrorApi };
-export const USAR_SIMULACION = true; //cambiar a false cuando el backend tenga los endpoints
+export const USAR_SIMULACION = false; //cambiar a false cuando el backend tenga los endpoints
 
 async function pedir(metodo, ruta, cuerpo) { //hace la petición HTTP y devuelve el JSON
   if (USAR_SIMULACION) return simulacion.responder(metodo, ruta, cuerpo);
